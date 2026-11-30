@@ -3,57 +3,31 @@ import cors from 'cors';
 
 const app = express();
 app.use(cors());
-app.use(express.json({ limit: '4mb' }));
+app.use(express.json({ limit: '2mb' }));
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const GEMINI_MODEL = 'gemini-3.8-flash';
+const MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-2.5-flash-lite'];
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function imageUrlToInlineData(url) {
+async function tryGenerate(model, body) {
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${GEMINI_API_KEY}`;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 12000);
+
   try {
-    const res = await fetch(url);
-    if (!res.ok) return null;
-    const mimeType = res.headers.get('content-type') || 'image/jpeg';
-    if (!mimeType.startsWith('image/')) return null;
-    const buffer = Buffer.from(await res.arrayBuffer());
-    return {
-      inlineData: {
-        mimeType,
-        data: buffer.toString('base64')
-      }
-    };
-  } catch {
-    return null;
-  }
-}
-
-async function callGeminiWithRetry(body, retries = 3) {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent?key=${GEMINI_API_KEY}`;
-
-  for (let attempt = 0; attempt <= retries; attempt++) {
     const response = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body)
+      body: JSON.stringify(body),
+      signal: controller.signal
     });
-
     const data = await response.json();
-    if (response.ok) {
-      return { ok: true, status: response.status, data };
-    }
-
-    const msg = data?.error?.message || '';
-    const isBusy =
-      response.status === 429 ||
-      response.status === 503 ||
-      /high demand|overloaded|unavailable/i.test(msg);
-
-    if (!isBusy || attempt === retries) {
-      return { ok: false, status: response.status, data };
-    }
-
-    await sleep(1500 * (attempt + 1));
+    return { ok: response.ok, status: response.status, data };
+  } catch (err) {
+    return { ok: false, status: 504, data: { error: { message: err.message || 'Timeout' } } };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -63,21 +37,12 @@ app.get('/', (_req, res) => {
 
 app.post('/api/solve', async (req, res) => {
   try {
-    const { rawText, images = [] } = req.body;
-    if (!rawText && images.length === 0) {
+    const { rawText } = req.body;
+    if (!rawText) {
       return res.status(400).json({ answer: 'Пустой вопрос' });
     }
 
-    const imageParts = (await Promise.all(images.slice(0, 3).map(imageUrlToInlineData))).filter(Boolean);
-
-    const parts = [
-      {
-        text: `Определи правильный ответ на вопрос теста.\nВыдай ТОЛЬКО сам правильный ответ (или варианты, если их несколько). Без объяснений, без вступлений и без лишних слов.\n\nТекст со страницы:\n${rawText}`
-      },
-      ...imageParts
-    ];
-
-    const result = await callGeminiWithRetry({
+    const requestBody = {
       systemInstruction: {
         parts: [
           {
@@ -85,28 +50,60 @@ app.post('/api/solve', async (req, res) => {
           }
         ]
       },
-      contents: [{ role: 'user', parts }],
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            {
+              text: `Определи правильный ответ на вопрос теста.\nВыдай ТОЛЬКО сам правильный ответ (или варианты, если их несколько). Без объяснений и лишних слов.\n\nТекст со страницы:\n${rawText}`
+            }
+          ]
+        }
+      ],
       generationConfig: {
         temperature: 0,
-        maxOutputTokens: 150
+        maxOutputTokens: 120
       }
-    });
+    };
 
-    if (!result.ok) {
-      console.error('Gemini API error:', result.data);
-      return res.status(502).json({
-        answer: result.data?.error?.message || 'Модель перегружена, попробуй ещё раз'
-      });
+    let lastError = 'Модели перегружены, попробуй ещё раз';
+
+    for (const model of MODELS) {
+      const attempt1 = await tryGenerate(model, requestBody);
+      if (attempt1.ok) {
+        const answer =
+          attempt1.data?.candidates?.[0]?.content?.parts
+            ?.map((p) => p.text)
+            .filter(Boolean)
+            .join('')
+            .trim() || 'Нет ответа';
+        return res.json({ answer });
+      }
+
+      lastError = attempt1.data?.error?.message || lastError;
+      const busy =
+        attempt1.status === 429 ||
+        attempt1.status === 503 ||
+        attempt1.status === 504 ||
+        /high demand|overloaded|unavailable|quota/i.test(lastError);
+
+      if (busy) {
+        await sleep(600);
+        const attempt2 = await tryGenerate(model, requestBody);
+        if (attempt2.ok) {
+          const answer =
+            attempt2.data?.candidates?.[0]?.content?.parts
+              ?.map((p) => p.text)
+              .filter(Boolean)
+              .join('')
+              .trim() || 'Нет ответа';
+          return res.json({ answer });
+        }
+        lastError = attempt2.data?.error?.message || lastError;
+      }
     }
 
-    const answer =
-      result.data?.candidates?.[0]?.content?.parts
-        ?.map((p) => p.text)
-        .filter(Boolean)
-        .join('')
-        .trim() || 'Нет ответа';
-
-    res.json({ answer });
+    return res.status(502).json({ answer: lastError });
   } catch (err) {
     console.error(err);
     res.status(500).json({ answer: 'Ошибка сервера' });
