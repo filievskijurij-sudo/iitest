@@ -6,7 +6,8 @@ app.use(cors());
 app.use(express.json({ limit: '2mb' }));
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-2.5-flash-lite'];
+const MODELS = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.5-flash-lite'];
+```[cite: 9]
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
